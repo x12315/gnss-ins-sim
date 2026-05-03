@@ -624,6 +624,162 @@ def gps_gen(ref_gps, gps_err, gps_type=0):
                          ref_gps[:, 3:6] + vel_noise])
     return gps_mea
 
+def geo_param_inline(llh_rad):
+    """
+    根据参考点纬度、经度、高度（弧度、米）计算地球椭球参数
+    Returns:
+        [M, N, 0, 0, cos(lat)]  # 兼容原索引 0,1,4
+    """
+    lat, lon, alt = llh_rad  # lat, lon in rad, alt in m
+    a = 6378137.0            # 长半轴 (m)
+    f = 1 / 298.257223563    # 扁率
+    e2 = 2*f - f*f           # 第一偏心率平方
+    sin_lat = np.sin(lat)
+    cos_lat = np.cos(lat)
+    N = a / np.sqrt(1 - e2 * sin_lat**2)   # 卯酉圈曲率半径
+    M = a * (1 - e2) / (1 - e2 * sin_lat**2)**1.5  # 子午圈曲率半径
+    # 返回一个列表，确保索引4存在（cos_lat）
+    return [M, N, 0.0, 0.0, cos_lat]
+
+    
+def gps_gen_k(ref_gps, gps_err, gps_type=0):
+    '''
+    Add error to true GPS data according to GPS receiver error parameters
+    Args:
+        ref_gps: If gps_type is 0, [Lat, Lon, Alt, vx, vy, vz], [rad, rad, m].
+                 If gps_type is 1, [x, y, z, vx, vy, vz], [m, m, m].
+                 ref_gps data are expressed in the navigation frame.
+        gps_err: GPS receiver parameters.
+            Basic fields (always required):
+                'stdp': RMS position error, [m, m, m].
+                'stdv': RMS velocity error, [m/s, m/s, m/s].
+            Optional advanced fields (for MCKF‑advantage test):
+                'tau_p' : array_like(3) – position correlation time (s), default 0 (white)
+                'tau_v' : array_like(3) – velocity correlation time (s), default 0
+                'pulse' : dict with keys:
+                    'pos_peaks' : array_like(3) – peak position error (m)
+                    'vel_peaks' : array_like(3) – peak velocity error (m/s)
+                    'duration'  : float – pulse duration (s)
+                    'num_pulses': int – number of pulses
+                    'shape'     : 'half_sine' / 'triangle' / 'rectangle'
+                'non_gaussian': dict with keys:
+                    'contamination': float (0..1) – outlier ratio
+                    'outlier_scale': float – outlier standard deviation multiplier
+        gps_type: GPS data type.
+            0: default, position is in the form of [Lat, Lon, Alt], rad, m
+            1: position is in the form of [x, y, z], m
+    Returns:
+        gps_mea: ref_gps with error.
+    '''
+    import numpy as np
+    from scipy.linalg import block_diag   # if needed, but we implement manually
+
+    n = ref_gps.shape[0]
+    dt = 1.0   # assume 1 Hz if not provided? Better to infer from time stamps
+    # But ref_gps does not contain timestamps. We assume constant dt=1 second.
+    # For higher fidelity, user can pass 'dt' inside gps_err.
+    dt = gps_err.get('dt', 1.0)
+
+    # ----- 1. Position error in meters (then convert to LLA if needed) -----
+    stdp_m = np.array(gps_err['stdp']).copy()
+    stdv   = np.array(gps_err['stdv']).copy()
+
+    # ----- 2. Generate errors (white OR colored + pulse + non‑Gaussian) -----
+    use_advanced = ('tau_p' in gps_err) or ('pulse' in gps_err) or ('non_gaussian' in gps_err)
+
+    if not use_advanced:
+        # ----- Original white noise model -----
+        pos_noise_m = stdp_m * np.random.randn(n, 3)
+        vel_noise    = stdv   * np.random.randn(n, 3)
+    else:
+        # ----- Advanced model: colored Gauss‑Markov + pulses + non‑Gaussian tails -----
+        tau_p = gps_err.get('tau_p', np.zeros(3))
+        tau_v = gps_err.get('tau_v', np.zeros(3))
+
+        # Generate colored noise for each axis (if tau>0)
+        def gm_errors(n, dt, sigma, tau):
+            if tau <= 0:
+                return sigma * np.random.randn(n)
+            phi = np.exp(-dt / tau)
+            sigma_w = sigma * np.sqrt(1 - phi**2)
+            e = np.zeros(n)
+            e[0] = np.random.normal(0, sigma)
+            for k in range(1, n):
+                e[k] = phi * e[k-1] + np.random.normal(0, sigma_w)
+            return e
+
+        pos_err_m = np.zeros((n, 3))
+        vel_err   = np.zeros((n, 3))
+        for i in range(3):
+            pos_err_m[:, i] = gm_errors(n, dt, stdp_m[i], tau_p[i])
+            vel_err[:, i]   = gm_errors(n, dt, stdv[i],   tau_v[i])
+
+        # ----- Add pulses (if configured) -----
+        if 'pulse' in gps_err:
+            pcfg = gps_err['pulse']
+            pos_peaks = np.atleast_1d(pcfg.get('pos_peaks', [0,0,0]))
+            vel_peaks = np.atleast_1d(pcfg.get('vel_peaks', [0,0,0]))
+            dur = pcfg['duration']
+            num = pcfg['num_pulses']
+            shape = pcfg.get('shape', 'half_sine')
+            t = np.arange(n) * dt
+            total_time = (n-1)*dt
+
+            def pulse_wave(t_rel, dur, shape):
+                t_rel = np.clip(t_rel, 0, dur)
+                if shape == 'half_sine':
+                    return np.sin(np.pi * t_rel / dur)
+                elif shape == 'triangle':
+                    return 1.0 - np.abs(2*t_rel/dur - 1.0)
+                else:  # rectangle
+                    return 1.0
+
+            # Random start times
+            start_times = np.random.uniform(0, total_time - dur, num)
+            for start in start_times:
+                idx_start = int(round(start / dt))
+                idx_end   = min(n, int(round((start + dur) / dt)))
+                t_seg = t[idx_start:idx_end] - start
+                wave = pulse_wave(t_seg, dur, shape)
+                for i in range(3):
+                    if pos_peaks[i] != 0:
+                        pos_err_m[idx_start:idx_end, i] += pos_peaks[i] * wave
+                    if vel_peaks[i] != 0:
+                        vel_err[idx_start:idx_end, i] += vel_peaks[i] * wave
+
+        # ----- Add non‑Gaussian contamination (heavy tails) -----
+        if 'non_gaussian' in gps_err:
+            ng = gps_err['non_gaussian']
+            contam = ng.get('contamination', 0.0)
+            outlier_scale = ng.get('outlier_scale', 10.0)
+            if contam > 0:
+                # Replace some samples with large noise
+                for i in range(3):
+                    mask = np.random.rand(n) < contam
+                    pos_err_m[mask, i] = np.random.normal(0, stdp_m[i] * outlier_scale, size=np.sum(mask))
+                    vel_err[mask, i]   = np.random.normal(0, stdv[i]   * outlier_scale, size=np.sum(mask))
+
+        pos_noise_m = pos_err_m
+        vel_noise   = vel_err
+
+    # ----- 3. Convert position noise from meters to LLA if needed -----
+    if gps_type == 0:
+        # Need earth radius at first sample (assume small area)
+        # Convert meter noise to radian noise
+        pos_noise_lla = np.zeros_like(pos_noise_m)
+        earth_param = geo_param_inline(ref_gps[0, 0:3])
+        pos_noise_lla[:, 0] = pos_noise_m[:, 0] / earth_param[0]
+        pos_noise_lla[:, 1] = pos_noise_m[:, 1] / (earth_param[1] * earth_param[4])
+        pos_noise_lla[:, 2] = pos_noise_m[:, 2]                                   # alt (m)
+        pos_noise = pos_noise_lla
+    else:
+        pos_noise = pos_noise_m
+
+    # ----- 4. Apply noise to reference data -----
+    gps_mea = np.hstack([ref_gps[:, 0:3] + pos_noise,
+                         ref_gps[:, 3:6] + vel_noise])
+    return gps_mea
+
 def odo_gen(ref_odo, odo_err):
     '''
     Add error to true odometer data.

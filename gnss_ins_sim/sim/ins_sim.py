@@ -495,7 +495,7 @@ class Sim(object):
                                     self.imu.gyro_err, vib_def_gyro)
             self.dmgr.add_data(self.dmgr.gyro.name, gyro, key=i)
             if self.imu.gps:
-                gps = pathgen.gps_gen(self.dmgr.ref_gps.data, self.imu.gps_err,\
+                gps = pathgen.gps_gen_k(self.dmgr.ref_gps.data, self.imu.gps_err,\
                                                    self.ref_frame)
                 self.dmgr.add_data(self.dmgr.gps.name, gps, key=i)
             if self.imu.magnetometer:
